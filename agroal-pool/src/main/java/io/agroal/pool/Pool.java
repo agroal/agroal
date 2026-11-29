@@ -39,6 +39,14 @@ public interface Pool extends MetricsEnabledListener, AutoCloseable, ResourceRec
 
     void returnConnectionHandler(ConnectionHandler handler) throws SQLException;
 
+    /**
+     * AG-330 - Signals that this handler was found to be unusable, so that the pool can react to a database node or a
+     * connection pooler that is going away. See {@link AgroalConnectionPoolConfiguration#validationFailureBorrowWindow()}.
+     * <p>
+     * The caller has already taken the handler out of service; this only reports the failure.
+     */
+    void failConnectionHandler(ConnectionHandler handler);
+
     void flushPool(FlushMode mode);
 
     boolean isHealthy(boolean newConnection) throws SQLException;
