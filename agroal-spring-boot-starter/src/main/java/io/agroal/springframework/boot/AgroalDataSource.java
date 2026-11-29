@@ -158,6 +158,10 @@ public class AgroalDataSource implements io.agroal.api.AgroalDataSource, Initial
         connectionPoolConfiguration.validationFailureFlushThreshold( threshold );
     }
 
+    public void setValidationFailureBorrowWindow(Duration window) {
+        connectionPoolConfiguration.validationFailureBorrowWindow( window );
+    }
+
     public void setJtaTransactionIntegration(TransactionIntegration transactionIntegration) {
         connectionPoolConfiguration.transactionIntegration( transactionIntegration );
     }
