@@ -55,6 +55,7 @@ public class AgroalConnectionPoolConfigurationSupplier implements Supplier<Agroa
     Duration leakTimeout = ZERO;
     Duration validationTimeout = ZERO;
     int validationFailureFlushThreshold = 1;
+    Duration validationFailureBorrowWindow = ZERO;
     Duration reapTimeout = ZERO;
     Duration maxLifetime = ZERO;
     volatile Duration acquisitionTimeout = ZERO;
@@ -94,6 +95,7 @@ public class AgroalConnectionPoolConfigurationSupplier implements Supplier<Agroa
         leakTimeout = existingConfiguration.leakTimeout();
         validationTimeout = existingConfiguration.validationTimeout();
         validationFailureFlushThreshold = existingConfiguration.validationFailureFlushThreshold();
+        validationFailureBorrowWindow = existingConfiguration.validationFailureBorrowWindow();
         reapTimeout = existingConfiguration.reapTimeout();
         maxLifetime = existingConfiguration.maxLifetime();
         acquisitionTimeout = existingConfiguration.acquisitionTimeout();
@@ -356,6 +358,18 @@ public class AgroalConnectionPoolConfigurationSupplier implements Supplier<Agroa
     }
 
     /**
+     * Sets the duration for which every connection is validated on borrow after one has been found to be unusable.
+     * Default is {@link Duration#ZERO} meaning that this feature is disabled. Useful against a database node or a
+     * connection pooler that drains its clients gracefully, closing each connection once its transaction ends, which
+     * no amount of idle validation can detect. See {@link AgroalConnectionPoolConfiguration#validationFailureBorrowWindow()}.
+     */
+    public AgroalConnectionPoolConfigurationSupplier validationFailureBorrowWindow(Duration window) {
+        checkLock();
+        validationFailureBorrowWindow = window;
+        return this;
+    }
+
+    /**
      * Sets the duration for eviction of idle connections. Default is {@link Duration#ZERO} meaning that this feature is disabled.
      */
     public AgroalConnectionPoolConfigurationSupplier reapTimeout(Duration timeout) {
@@ -429,6 +443,9 @@ public class AgroalConnectionPoolConfigurationSupplier implements Supplier<Agroa
         }
         if ( validationFailureFlushThreshold > maxSize ) {
             throw new IllegalArgumentException( "Validation failure flush threshold must not be greater than max size" );
+        }
+        if ( validationFailureBorrowWindow.isNegative() ) {
+            throw new IllegalArgumentException( "Validation failure borrow window must not be negative" );
         }
         if ( connectionFactoryConfigurationSupplier == null ) {
             throw new IllegalArgumentException( "Connection factory configuration not defined" );
@@ -582,6 +599,11 @@ public class AgroalConnectionPoolConfigurationSupplier implements Supplier<Agroa
             @Override
             public int validationFailureFlushThreshold() {
                 return validationFailureFlushThreshold;
+            }
+
+            @Override
+            public Duration validationFailureBorrowWindow() {
+                return validationFailureBorrowWindow;
             }
 
             @Override

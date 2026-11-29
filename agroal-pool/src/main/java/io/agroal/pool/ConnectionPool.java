@@ -101,6 +101,8 @@ public final class ConnectionPool implements Pool {
 
     private final boolean borrowValidationEnabled;
     private final boolean idleValidationEnabled;
+    private final boolean borrowWindowEnabled;
+    private final long borrowWindowNanos;
     private final boolean leakEnabled;
     private final boolean validationEnabled;
     private final boolean reapEnabled;
@@ -115,6 +117,15 @@ public final class ConnectionPool implements Pool {
     // generation are discarded on borrow instead of validated one by one; connections created afterwards are trusted.
     // That bounds the amount of connections discarded and recreated to the size of the stale pool.
     private final AtomicLong poolGeneration = new AtomicLong();
+
+    // AG-330: deadline until which every connection is validated on borrow, set whenever a connection is found to be
+    // unusable. A connection closed by the peer while it was checked out (e.g. a proxy draining its clients at the end
+    // of each transaction) cannot be detected without a round trip, and the pool has no reason to make one: the
+    // connection was in use a moment ago, so it is not idle. Validating on borrow catches it, but paying a round trip
+    // on every acquisition for the whole life of the pool is what idleValidationTimeout exists to avoid. So the cost is
+    // paid only while something is known to be wrong, and the connections that are still healthy are kept, unlike the
+    // pool flush of validationFailureFlushThreshold. Compared through nanoTime() differences, for the wrap-around.
+    private volatile long borrowWindowDeadline;
 
     private MetricsRepository metricsRepository;
     private ConnectionCache localCache;
@@ -133,6 +144,9 @@ public final class ConnectionPool implements Pool {
 
         borrowValidationEnabled = configuration.validateOnBorrow();
         idleValidationEnabled = !configuration.validateOnBorrow() && !configuration.idleValidationTimeout().isZero();
+        borrowWindowEnabled = !configuration.validateOnBorrow() && !configuration.validationFailureBorrowWindow().isZero();
+        borrowWindowNanos = configuration.validationFailureBorrowWindow().toNanos();
+        borrowWindowDeadline = nanoTime(); // already expired
         leakEnabled = !configuration.leakTimeout().isZero();
         validationEnabled = !configuration.validationTimeout().isZero();
         reapEnabled = !configuration.reapTimeout().isZero();
@@ -249,8 +263,7 @@ public final class ConnectionPool implements Pool {
                 if ( checkedOutHandler == null ) {
                     checkedOutHandler = handlerFromSharedCache();
                 }
-            } while ( ( borrowValidationEnabled && !borrowValidation( checkedOutHandler ) )
-                    || ( idleValidationEnabled && !idleValidation( checkedOutHandler ) ) );
+            } while ( !acquisitionValidation( checkedOutHandler ) );
 
             if ( metricsRepository.collectPoolMetrics() ) {
                 activeCount.increment();
@@ -326,8 +339,7 @@ public final class ConnectionPool implements Pool {
                 if ( checkedOutHandler == null ) {
                     checkedOutHandler = handlerFromSharedCache();
                 }
-            } while ( ( borrowValidationEnabled && !borrowValidation( checkedOutHandler ) )
-                    || ( idleValidationEnabled && !idleValidation( checkedOutHandler ) ) );
+            } while ( !acquisitionValidation( checkedOutHandler ) );
             transactionIntegration.associate( checkedOutHandler, checkedOutHandler.getXaResource() );
 
             if ( metricsRepository.collectPoolMetrics() ) {
@@ -462,6 +474,32 @@ public final class ConnectionPool implements Pool {
         return handler;
     }
 
+    // Validation performed when a connection leaves the pool (foreground validation). borrowValidationEnabled and
+    // idleValidationEnabled are mutually exclusive by construction, validateOnBorrow overriding any idle timeout.
+    private boolean acquisitionValidation(ConnectionHandler handler) {
+        if ( borrowValidationEnabled || insideBorrowWindow() ) {
+            return borrowValidation( handler );
+        }
+        if ( idleValidationEnabled ) {
+            return idleValidation( handler );
+        }
+        return true;
+    }
+
+    // AG-330 - a connection was found to be unusable: for a bounded window validate every connection on borrow, so that
+    // the connections killed while they were checked out are caught instead of being handed out, and so that only the
+    // dead ones are replaced. Each occurrence extends the window.
+    @Override
+    public void onConnectionFailure() {
+        if ( borrowWindowEnabled ) {
+            borrowWindowDeadline = nanoTime() + borrowWindowNanos;
+        }
+    }
+
+    private boolean insideBorrowWindow() {
+        return borrowWindowEnabled && nanoTime() - borrowWindowDeadline < 0;
+    }
+
     private boolean idleValidation(ConnectionHandler handler) {
         if ( handler.getGeneration() >= poolGeneration.get() && !handler.isIdle( configuration.idleValidationTimeout() ) ) {
             return true;
@@ -515,6 +553,7 @@ public final class ConnectionPool implements Pool {
             return true;
         } else {
             handler.failValidation();
+            onConnectionFailure(); // AG-330
             if ( removeFromPool( handler ) ) {
                 metricsRepository.afterConnectionInvalid();
                 fireOnConnectionInvalid( listeners, handler );
@@ -594,14 +633,25 @@ public final class ConnectionPool implements Pool {
             return;
         }
 
-        try {
-            // JDBC 4.3 Request Boundaries: signal the driver that the request ended before the connection is reset for reuse
-            if ( requestBoundariesEnabled ) {
+        // JDBC 4.3 Request Boundaries: signal the driver that the request ended before the connection is reset for reuse
+        if ( requestBoundariesEnabled ) {
+            try {
                 handler.endRequest();
+            } catch ( SQLException sqlException ) {
+                // AG-330 - endRequest() is optional and a driver may throw from it. That must not skip the reset
+                // below, which is what puts the connection's attributes back for the next user.
+                fireOnWarning( listeners, sqlException );
             }
-            handler.resetConnection();
-        } catch ( SQLException sqlException ) {
-            fireOnWarning( listeners, sqlException );
+        }
+        if ( handler.isAcquirable() ) { // a failed endRequest() may have flushed the handler through the ExceptionSorter
+            try {
+                handler.resetConnection();
+            } catch ( SQLException sqlException ) {
+                if ( !handler.isAcquirable() ) {
+                    onConnectionFailure(); // AG-330 - the reset disqualified this connection
+                }
+                fireOnWarning( listeners, sqlException );
+            }
         }
         localCache.put( handler );
         fireOnConnectionReturnInterceptor( interceptors, handler );

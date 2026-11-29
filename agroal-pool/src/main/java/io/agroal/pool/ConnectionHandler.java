@@ -195,7 +195,11 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
                 }
                 // other attributes do not have default values in connectionFactoryConfiguration
             } catch ( SQLException se ) {
-                setFlushOnly( se );
+                // AG-330 - Agroal could not restore this connection for reuse, so its attributes are left in an
+                // unknown state (and the dirty set is cleared below either way): it must not go back into the pool.
+                // Deliberately not routed through the ExceptionSorter, whose question is whether a connection is
+                // still usable after an exception. Here the reset itself did not complete, however benign the error.
+                setFlushOnly();
                 throw se;
             } finally {
                 dirtyAttributes.clear();
@@ -548,6 +552,7 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
         if ( exceptionSorter != null && exceptionSorter.isFatal( se ) ) {
             stateUpdater.set( this, State.FLUSH );
             isHeldOverCommit = false;
+            connectionPool.onConnectionFailure(); // AG-330
         }
     }
 

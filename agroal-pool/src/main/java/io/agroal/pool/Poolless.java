@@ -116,6 +116,9 @@ public final class Poolless implements Pool {
         if ( !configuration.idleValidationTimeout().isZero() ) {
             fireOnInfo( listeners, "Idle validation not supported in pool-less mode" );
         }
+        if ( !configuration.validationFailureBorrowWindow().isZero() ) {
+            fireOnInfo( listeners, "Validation failure borrow window not supported in pool-less mode" );
+        }
         if ( !configuration.leakTimeout().isZero() ) {
             fireOnInfo( listeners, "Leak detection not pro-active in pool-less mode" );
         }
@@ -358,6 +361,12 @@ public final class Poolless implements Pool {
 
         fireOnConnectionReturnInterceptor( interceptors, handler );
         flushHandler( handler );
+    }
+
+    @Override
+    public void onConnectionFailure() {
+        // AG-330 - no-op: every connection is flushed when it is returned, so none is ever reused and there is
+        // nothing to revalidate on borrow
     }
 
     // --- Exposed statistics //
