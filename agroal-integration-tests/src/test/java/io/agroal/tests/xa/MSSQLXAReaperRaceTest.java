@@ -56,6 +56,18 @@ class MSSQLXAReaperRaceTest extends XAReaperRaceTestBase {
         return true;
     }
 
+    /**
+     * AG-332 - MSDTC cancels and then forgets the distributed transaction as soon as end(TMFAIL)
+     * disassociates the branch. When the reaper's delayed rollback() reaches the server after
+     * that, the driver answers XAER_NOTA: the branch is already rolled back. Whether MSDTC gets
+     * there first depends on how much wall clock passes between the two calls, so the outcome is
+     * machine dependent and must not fail the test.
+     */
+    @Override
+    boolean rollbackMayReportNoSuchTransaction() {
+        return true;
+    }
+
     @Override
     String createTableDDL() {
         return "IF OBJECT_ID('xa_reaper_test', 'U') IS NULL " +

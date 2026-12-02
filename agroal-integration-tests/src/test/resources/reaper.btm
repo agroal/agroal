@@ -52,15 +52,17 @@ DO clear("rollback-started"),
 ENDRULE
 
 # On failed rollback (e.g. Oracle XAER_PROTO), clear the flag so that
-# a Narayana retry cannot falsely set rollbackSucceeded.
+# a Narayana retry cannot falsely set rollbackSucceeded, and record the error
+# code so the test can tell XAER_NOTA from a genuine rollback failure.
 RULE Clear rollback-started on failure
 CLASS io.agroal.narayana.BaseXAResource
 METHOD rollback
 AT EXCEPTION EXIT
-BIND NOTHING
+BIND thrown = $^
 IF flagged("rollback-started")
 DO clear("rollback-started"),
-   debug("reaper: rollback() failed, clearing rollback-started")
+   debug("reaper: rollback() failed, clearing rollback-started"),
+   io.agroal.tests.xa.XAReaperRaceTestBase.markRollbackFailed(thrown)
 ENDRULE
 
 # After the app thread's INSERT attempt, release the reaper so it can
