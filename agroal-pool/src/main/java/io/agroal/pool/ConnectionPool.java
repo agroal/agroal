@@ -602,6 +602,9 @@ public final class ConnectionPool implements Pool {
         }
 
         try {
+            // AG-333 - discard a transaction the application left open, before the driver is told the request ended
+            // and before resetConnection() restores auto-commit, which would commit that very transaction
+            handler.rollbackActiveTransaction();
             // JDBC 4.3 Request Boundaries: signal the driver that the request ended before the connection is reset for reuse
             if ( requestBoundariesEnabled ) {
                 handler.endRequest();
