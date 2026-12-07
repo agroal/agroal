@@ -1,7 +1,6 @@
 package io.agroal.tests.xa;
 
 
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
@@ -10,6 +9,8 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.logging.Logger;
+
+import javax.transaction.xa.XAException;
 
 import org.jboss.byteman.contrib.bmunit.BMScript;
 import org.jboss.byteman.contrib.bmunit.BMUnitConfig;
@@ -33,8 +34,15 @@ abstract class XAReaperRaceTestBase {
     // Set by Byteman rule when rollback() completes successfully on the reaper thread
     static volatile boolean rollbackSucceeded;
 
+    // AG-332 - set by Byteman rule to the XAException error code when rollback() throws on the reaper thread
+    static volatile int rollbackErrorCode;
+
     public static void markRollbackSucceeded() {
         rollbackSucceeded = true;
+    }
+
+    public static void markRollbackFailed(Throwable throwable) {
+        rollbackErrorCode = throwable instanceof XAException xaException ? xaException.errorCode : 0;
     }
 
     abstract String xaDataSourceClassName();
@@ -53,6 +61,31 @@ abstract class XAReaperRaceTestBase {
      */
     boolean slowSQLThrowsOnReaperTimeout() {
         return false;
+    }
+
+    /**
+     * AG-332 - Whether the resource manager can roll back the branch on its own and forget it
+     * before the reaper's rollback() reaches it, in which case the driver answers XAER_NOTA.
+     *
+     * The Byteman script holds the reaper at rollback() entry, after end(TMFAIL) has run, until
+     * the application thread is done. A resource manager that aborts the branch as soon as it is
+     * disassociated wins that race whenever enough wall clock passes in between, which makes the
+     * error code machine dependent. XAER_NOTA means the branch is gone, which is what this test
+     * wants; the data leak check below is what verifies the rollback actually happened.
+     */
+    boolean rollbackMayReportNoSuchTransaction() {
+        return false;
+    }
+
+    private void assertReaperRolledBack() {
+        if ( rollbackSucceeded ) {
+            return;
+        }
+        if ( rollbackMayReportNoSuchTransaction() && rollbackErrorCode == XAException.XAER_NOTA ) {
+            logger.info( "Reaper's rollback() reported XAER_NOTA: the resource manager had already rolled back the branch" );
+            return;
+        }
+        fail( "Reaper's rollback() must have completed successfully, but it failed with XAException error code " + rollbackErrorCode );
     }
 
     String createTableDDL() {
@@ -94,6 +127,7 @@ abstract class XAReaperRaceTestBase {
             }
 
             rollbackSucceeded = false;
+            rollbackErrorCode = 0;
 
             // Short timeout — the real TransactionReaper will fire after this
             txManager.setTransactionTimeout( 2 );
@@ -139,7 +173,7 @@ abstract class XAReaperRaceTestBase {
             Connection verify = null;
             try {
                 verify = dataSource.getConnection();
-                assertTrue( rollbackSucceeded, "Reaper's rollback() must have completed successfully" );
+                assertReaperRolledBack();
             } catch ( SQLException e ) {
                 // Acquisition timed out — the connection is stuck because rollback failed.
                 // Increase pool size to get a fresh connection and still verify data leaks.
