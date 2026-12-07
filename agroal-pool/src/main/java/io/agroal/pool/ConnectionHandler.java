@@ -82,6 +82,11 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
     // flag to indicate that this the connection is enlisted to a transaction
     private boolean enlisted;
 
+    // AG-333 - flag to indicate the transaction integration drove a transaction on this connection since it was handed out.
+    // Unlike enlisted, which transactionEnd() clears before the connection is returned, this survives until the connection
+    // is back in the pool, which is where it is needed to tell an application managed transaction from a container managed one.
+    private boolean transactionManaged;
+
     // the default value for isolation level and connection holdability
     private final int defaultIsolationLevel;
     private final int defaultHoldability;
@@ -169,6 +174,35 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
             connection.endRequest();
         } catch ( SQLException se ) {
             setFlushOnly( se );
+            throw se;
+        }
+    }
+
+    // AG-333 - Discard a transaction the application left open when it returned the connection.
+    //
+    // Without this the connection goes back into the pool with that transaction still open, and the work of a unit
+    // that never reached commit() ends up permanently in the database: either resetConnection() below restores
+    // auto-commit, which JDBC defines as committing the open transaction, or, on a pool configured with auto-commit
+    // off, nothing is restored at all and the next, unrelated borrower commits it along with its own work.
+    //
+    // Called before endRequest(), because a JDBC 4.3 driver is allowed to reject endRequest() while a transaction
+    // is active, and before resetConnection(), because that is where the committing setAutoCommit() happens.
+    //
+    // Connections whose transaction was driven by the transaction integration are left alone: the transaction manager
+    // has already completed the branch by the time the connection is returned, and for XA the JDBC contract does not
+    // allow Connection.rollback() on a connection taking part in a distributed transaction.
+    public void rollbackActiveTransaction() throws SQLException {
+        if ( transactionManaged ) {
+            transactionManaged = false;
+            return;
+        }
+        try {
+            if ( !connection.getAutoCommit() ) {
+                connection.rollback();
+            }
+        } catch ( SQLException se ) {
+            // the transaction state of this connection is now unknown, so it must not be handed to another caller
+            setFlushOnly();
             throw se;
         }
     }
@@ -434,6 +468,7 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
                 setDirtyAttribute( AUTOCOMMIT );
             }
             enlisted = true;
+            transactionManaged = true;
         } catch ( SQLException se ) {
             setFlushOnly( se );
             throw se;

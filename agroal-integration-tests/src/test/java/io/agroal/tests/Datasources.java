@@ -29,10 +29,24 @@ public class Datasources {
      * @throws SQLException
      */
     public static AgroalDataSource createDataSource(JdbcDatabaseContainer container) throws SQLException {
+        return createDataSource(container, true);
+    }
+
+    /**
+     * Create an AgroalDataSource from a Testcontainers JDBC Database Container, with the pool
+     * handing out connections in the given auto-commit mode.
+     *
+     * @param container
+     * @param autoCommit the auto-commit mode pooled connections are created with and reset to
+     * @return
+     * @throws SQLException
+     */
+    public static AgroalDataSource createDataSource(JdbcDatabaseContainer container, boolean autoCommit) throws SQLException {
         AgroalDataSourceConfigurationSupplier configurationSupplier = new AgroalDataSourceConfigurationSupplier()
                 .connectionPoolConfiguration(cp -> cp
                         .maxSize(1)
                         .connectionFactoryConfiguration(cf -> cf
+                                .autoCommit(autoCommit)
                                 .connectionProviderClassName(container.getDriverClassName())
                                 .jdbcUrl(container.getJdbcUrl())
                                 .principal(new NamePrincipal(container.getUsername()))
