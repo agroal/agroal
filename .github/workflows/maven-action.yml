@@ -32,6 +32,9 @@ jobs:
   test:
     needs: build
     strategy:
+      # AG-332 - one failing combination should not cancel the other five: a cancelled job
+      # reports as a failed check, so a single failure is reported as six.
+      fail-fast: false
       matrix:
         java: [ 25, 21, 17 ]
         os: [ ubuntu-latest, windows-latest ]

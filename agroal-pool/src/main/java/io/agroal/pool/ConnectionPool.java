@@ -220,6 +220,13 @@ public final class ConnectionPool implements Pool {
             }
         }
 
+        // AG-331 - destruction here is unconditional: a handler in the snapshot is destroyed whether or not it is
+        // still in allConnections. Every other remover (see returnConnectionHandler and FlushTask) takes the handler
+        // out of the list before it submits the DestroyConnectionTask, and once this executor is shut down that
+        // submission is rejected -- silently dropped by CallerRunsPolicy, or thrown back from executeNow -- so a
+        // handler missing from the list is no evidence that anyone closed its connection.
+        // A creation that publishes after the snapshot is taken is not destroyed here, and clear() below does not
+        // strand it either: the thread that created it retires it on its own (see createAndPoolConnection).
         for ( ConnectionHandler handler : allConnections ) {
             handler.setFlushOnly();
             new DestroyConnectionTask( handler ).run();
@@ -739,6 +746,24 @@ public final class ConnectionPool implements Pool {
 
             handler.markAvailable();
             allConnections.add( handler );
+
+            // AG-331 - close() marks the executor shut down before it drains allConnections, so a creation that
+            // publishes after that point owns the retirement of its own connection: close() has either already
+            // passed this handler by, or will find it in the list. The isShutdown() check made before connecting
+            // cannot cover this, as the pool can close while the driver call is in flight, and neither can a second
+            // plain check, as close() can still complete between the check and the publication above.
+            // tryFlushFromIdle() is the whole decision. It is a CAS from CHECKED_IN, so it fails for a handler that
+            // a borrower has just acquired, and for one that close() has already flushed -- which is what keeps the
+            // connection from being destroyed twice. Whether allConnections still holds the handler says nothing,
+            // as close() may have cleared the list in the meantime; the remove() below is only to keep a handler
+            // published after that clear() from staying in the list.
+            if ( housekeepingExecutor.isShutdown() ) {
+                if ( handler.tryFlushFromIdle() ) {
+                    allConnections.remove( handler );
+                    new DestroyConnectionTask( handler ).run();
+                }
+                throw new SQLException( "This pool is closing!" );
+            }
 
             createConnectionPermits.addAndGet( ( 1L << Integer.SIZE ) - 1 ); // Move 1 from low bits (permits) to hig bits (size)
             decrementPermits = false;
