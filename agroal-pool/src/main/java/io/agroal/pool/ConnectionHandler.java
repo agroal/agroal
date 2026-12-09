@@ -21,6 +21,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReferenceFieldUpdater;
 
 import static io.agroal.pool.ConnectionHandler.DirtyAttribute.AUTOCOMMIT;
@@ -91,6 +92,11 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
 
     // flag to indicate the connection is held
     private boolean isHeldOverCommit;
+
+    // AG-327 - guards the hand-back of this handler to the pool, so that transactionEnd() returns it once
+    // AtomicBoolean, and not a plain field, because transactionEnd() can be entered from the transaction
+    // completion thread and an application thread at the same time
+    private final AtomicBoolean returningToPool = new AtomicBoolean();
 
     // reference to the task that flushes this connection when it gets over it's maxLifetime
     private Future<?> maxLifetimeTask;
@@ -488,20 +494,31 @@ public final class ConnectionHandler implements TransactionAware, Acquirable {
     // Closing a wrapper calls onConnectionWrapperClose() which checks !enlisted: if enlisted is
     // already false it re-enters transactionEnd(), calling returnConnectionHandler() a second time.
     // The second return finds the connection already CHECKED_IN and destroys it.
+    // AG-327 - that ordering is not enough for the wrapper-driven entry into this method, which by
+    // construction happens with enlisted already false. A connection held over commit leaves its
+    // wrappers in enlistedOpenWrappers (the branch below clears enlisted without draining the list),
+    // so closing one of them drains the others, and each of those closes re-enters this method and
+    // returns the handler. Make the hand-back single-shot: only the outermost call returns the handler.
     @Override
     public void transactionEnd() throws SQLException {
-        if ( !isHeldOverCommit ) {
-            try {
-                if ( enlistedOpenWrappers.closeAllAutocloseableElements() != 0 ) {
-                    // should never happen, but it's here as a safeguard to prevent double returns in all cases.
-                    fireOnWarning( connectionPool.getListeners(), "Closing open connection(s) on after completion" );
-                }
-            } finally {
-                enlisted = false;
-                connectionPool.returnConnectionHandler( this );
-            }
-        } else {
+        if ( isHeldOverCommit ) {
             enlisted = false;
+            return;
+        }
+        if ( !returningToPool.compareAndSet( false, true ) ) {
+            // re-entered while draining enlistedOpenWrappers: the call that is draining returns the handler
+            return;
+        }
+        try {
+            if ( enlistedOpenWrappers.closeAllAutocloseableElements() != 0 ) {
+                fireOnWarning( connectionPool.getListeners(), "Closing open connection(s) on after completion" );
+            }
+        } finally {
+            enlisted = false;
+            // cleared before the hand-back, and not after: returnConnectionHandler() makes this handler
+            // available to another borrower, whose own transactionEnd() must be able to return it again
+            returningToPool.set( false );
+            connectionPool.returnConnectionHandler( this );
         }
     }
 

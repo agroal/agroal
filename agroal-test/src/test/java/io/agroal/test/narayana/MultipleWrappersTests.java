@@ -26,8 +26,10 @@ import jakarta.transaction.SystemException;
 import jakarta.transaction.TransactionManager;
 import jakarta.transaction.TransactionSynchronizationRegistry;
 import java.sql.Connection;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
+import java.sql.Statement;
 import java.util.logging.Logger;
 
 import static io.agroal.test.AgroalTestGroup.FUNCTIONAL;
@@ -36,6 +38,7 @@ import static io.agroal.test.MockDriver.deregisterMockDriver;
 import static io.agroal.test.MockDriver.registerMockDriver;
 import static java.time.Duration.ofSeconds;
 import static java.util.logging.Logger.getLogger;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -149,6 +152,67 @@ public class MultipleWrappersTests {
             assertEquals( 1, returnCounter.getAttemptsCount(), "Multiple return of Connection" );
             // AG-168 - This assertion may be revisited in the future. Read the issue for further details.
             assertEquals( 0, returnCounter.getWarningCount(), "Got a warning indicating the connection was closed by Agroal on rollback" );
+        } catch ( SystemException | NotSupportedException | HeuristicRollbackException | HeuristicMixedException | RollbackException e ) {
+            fail( "Transaction exception", e );
+        }
+    }
+
+    // AG-327 - transactionEnd() is re-entrant through enlistedOpenWrappers. The held-over-commit
+    // branch clears `enlisted` without draining the list, so closing one of two held wrappers drains
+    // the other, which re-enters onConnectionWrapperClose() -> transactionEnd() and returns the
+    // handler. The outer finally then returns the same handler a second time.
+    @Test
+    @DisplayName( "AG-327 - closing one of two held wrappers returns the Connection to the pool once" )
+    void heldWrappersCloseAfterCompletionTest() throws SQLException {
+        TransactionManager txManager = com.arjuna.ats.jta.TransactionManager.transactionManager();
+        TransactionSynchronizationRegistry txSyncRegistry = new com.arjuna.ats.internal.jta.transaction.arjunacore.TransactionSynchronizationRegistryImple();
+        ReturnCounterListener returnCounter = new ReturnCounterListener();
+
+        try ( AgroalDataSource dataSource = AgroalDataSource.from( new AgroalDataSourceConfigurationSupplier()
+                .metricsEnabled()
+                .connectionPoolConfiguration( cp -> cp
+                        .maxSize( 1 )
+                        .transactionIntegration( new NarayanaTransactionIntegration( txManager, txSyncRegistry ) )
+                ), returnCounter ) ) {
+
+            txManager.begin();
+
+            // Two wrappers on the same handler, both holding cursors over commit with an open Statement
+            Connection connectionOne = dataSource.getConnection();
+            connectionOne.setHoldability( ResultSet.HOLD_CURSORS_OVER_COMMIT );
+            Statement statementOne = connectionOne.createStatement();
+
+            Connection connectionTwo = dataSource.getConnection();
+            connectionTwo.setHoldability( ResultSet.HOLD_CURSORS_OVER_COMMIT );
+            Statement statementTwo = connectionTwo.createStatement();
+
+            txManager.commit();
+
+            assertAll(
+                    () -> assertFalse( connectionOne.isClosed(), "Held connection should remain open after commit" ),
+                    () -> assertFalse( connectionTwo.isClosed(), "Held connection should remain open after commit" ),
+                    () -> assertFalse( statementOne.isClosed(), "Held Statement should remain open after commit" ),
+                    () -> assertFalse( statementTwo.isClosed(), "Held Statement should remain open after commit" ),
+                    () -> assertEquals( 0, returnCounter.getAttemptsCount(), "Held connection returned to the pool on commit" ),
+                    () -> assertEquals( 1, dataSource.getMetrics().activeCount(), "Expecting one active connection" ) );
+
+            logger.info( "Closing one of the two held wrappers" );
+            connectionOne.close();
+
+            assertAll(
+                    () -> assertEquals( 1, returnCounter.getAttemptsCount(), "Multiple return of Connection" ),
+                    () -> assertEquals( 1, returnCounter.getReturnCount(), "Connection not returned to the pool" ),
+                    () -> assertEquals( 0, dataSource.getMetrics().activeCount(), "activeCount skewed by a double return" ),
+                    () -> assertEquals( 1, dataSource.getMetrics().availableCount(), "Expecting one available connection" ),
+                    () -> assertEquals( 0, dataSource.getMetrics().flushCount(), "Connection flushed by a double return" ) );
+
+            // the pooled connection must still be the one created, and usable
+            try ( Connection acquired = dataSource.getConnection() ) {
+                assertAll(
+                        () -> assertEquals( 1, dataSource.getMetrics().creationCount(), "Expecting a single physical connection" ),
+                        () -> assertEquals( 1, dataSource.getMetrics().activeCount(), "Expecting one active connection" ),
+                        () -> assertFalse( acquired.isClosed(), "Expecting an usable connection" ) );
+            }
         } catch ( SystemException | NotSupportedException | HeuristicRollbackException | HeuristicMixedException | RollbackException e ) {
             fail( "Transaction exception", e );
         }
