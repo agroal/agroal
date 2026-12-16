@@ -250,11 +250,13 @@ public final class ConnectionPool implements Pool {
         checkMultipleAcquisition();
         ConnectionHandler checkedOutHandler = null;
 
+        long deadline = acquisitionDeadline();
         try {
             do {
                 checkedOutHandler = (ConnectionHandler) localCache.get();
                 if ( checkedOutHandler == null ) {
-                    checkedOutHandler = handlerFromSharedCache();
+                    checkAcquisitionDeadline( deadline );
+                    checkedOutHandler = handlerFromSharedCache( deadline );
                 }
             } while ( ( borrowValidationEnabled && !borrowValidation( checkedOutHandler ) )
                     || ( idleValidationEnabled && !idleValidation( checkedOutHandler ) ) );
@@ -327,11 +329,13 @@ public final class ConnectionPool implements Pool {
         }
         checkMultipleAcquisition();
 
+        long deadline = acquisitionDeadline();
         try {
             do {
                 checkedOutHandler = (ConnectionHandler) localCache.get();
                 if ( checkedOutHandler == null ) {
-                    checkedOutHandler = handlerFromSharedCache();
+                    checkAcquisitionDeadline( deadline );
+                    checkedOutHandler = handlerFromSharedCache( deadline );
                 }
             } while ( ( borrowValidationEnabled && !borrowValidation( checkedOutHandler ) )
                     || ( idleValidationEnabled && !idleValidation( checkedOutHandler ) ) );
@@ -360,9 +364,25 @@ public final class ConnectionPool implements Pool {
         return (ConnectionHandler) transactionIntegration.getTransactionAware();
     }
 
-    private ConnectionHandler handlerFromSharedCache() throws SQLException {
-        long acquisitionTimeout = configuration.acquisitionTimeout().isZero() ? MAX_VALUE : configuration.acquisitionTimeout().toNanos();
-        long deadline = acquisitionTimeout == MAX_VALUE ? MAX_VALUE : nanoTime() + acquisitionTimeout;
+    private long acquisitionDeadline() {
+        return configuration.acquisitionTimeout().isZero() ? MAX_VALUE : nanoTime() + configuration.acquisitionTimeout().toNanos();
+    }
+
+    /**
+     * AG-334 - A failed validation on acquisition removes the connection from the pool and the acquisition is retried
+     * with another one. That retry has to be bounded by the acquisition timeout: a database that accepts connections
+     * but does not answer the validation query makes every attempt fail the same way, and the caller would block
+     * forever, creating and discarding one connection per round. Checked before a connection is taken from the shared
+     * cache, so an available connection is still handed out rather than the timeout thrown.
+     */
+    private void checkAcquisitionDeadline(long deadline) throws SQLException {
+        if ( deadline != MAX_VALUE && nanoTime() - deadline >= 0 ) {
+            throw new SQLException( "Sorry, acquisition timeout!" );
+        }
+    }
+
+    private ConnectionHandler handlerFromSharedCache(long deadline) throws SQLException {
+        long acquisitionTimeout = deadline == MAX_VALUE ? MAX_VALUE : Long.max( 0, deadline - nanoTime() );
         boolean collaborate = !VirtualThreadUtil.isVirtualThread();
         int retries = configuration.establishmentRetryAttempts();
         try {
@@ -697,7 +717,7 @@ public final class ConnectionPool implements Pool {
                 }
             } while ( healthHandler != null && !healthHandler.tryValidationFromIdle() );
         } else {
-            healthHandler = handlerFromSharedCache();
+            healthHandler = handlerFromSharedCache( acquisitionDeadline() );
             healthHandler.tryValidationFromActive();
         }
         return performValidation( healthHandler, true );
