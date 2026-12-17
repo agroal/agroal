@@ -24,6 +24,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.logging.Logger;
 
 import static io.agroal.test.AgroalTestGroup.FUNCTIONAL;
@@ -34,6 +35,7 @@ import static java.time.Duration.ofMillis;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.logging.Logger.getLogger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -549,6 +551,85 @@ public class ValidationTests {
     }
 
     @Test
+    @DisplayName( "validation that never succeeds does not block the acquisition forever" )
+    void borrowValidationNeverSucceedsTest() throws Exception {
+        int MAX_SIZE = 10, ACQUISITION_MS = 200, VALIDATION_MS = 300;
+
+        StallingConnection.reset();
+        StallingConnection.validationDelayMs.set( VALIDATION_MS );
+        StallingConnection.failValidations.set( Integer.MAX_VALUE ); // the database never answers the validation query
+
+        AgroalDataSourceConfigurationSupplier configurationSupplier = new AgroalDataSourceConfigurationSupplier()
+                .metricsEnabled()
+                .connectionPoolConfiguration( cp -> cp
+                        .initialSize( 0 )
+                        .minSize( 0 )
+                        .maxSize( MAX_SIZE )
+                        .validateOnBorrow( true )
+                        .acquisitionTimeout( ofMillis( ACQUISITION_MS ) )
+                        .connectionValidator( AgroalConnectionPoolConfiguration.ConnectionValidator.defaultValidator() )
+                        .connectionFactoryConfiguration( cf -> cf.connectionProviderClass( StallingDataSource.class ) )
+                );
+
+        try ( AgroalDataSource dataSource = AgroalDataSource.from( configurationSupplier ) ) {
+            AtomicReference<Throwable> error = new AtomicReference<>();
+            AtomicBoolean acquired = new AtomicBoolean();
+
+            // On a hang the acquisition never returns, so it cannot be made on the test thread
+            Thread borrower = new Thread( () -> {
+                try ( Connection connection = dataSource.getConnection() ) {
+                    acquired.set( true );
+                } catch ( Throwable t ) {
+                    error.set( t );
+                }
+            }, "borrower" );
+            borrower.setDaemon( true );
+            borrower.start();
+            borrower.join( 20 * VALIDATION_MS );
+
+            logger.info( format( "Created: {0}, destroyed: {1}, max open: {2}",
+                    StallingConnection.opened.get(), StallingConnection.closed.get(), StallingConnection.maxOpen.get() ) );
+
+            assertFalse( borrower.isAlive(), format(
+                    "Acquisition should not retry the validation forever. {0} physical connections created and discarded so far",
+                    StallingConnection.opened.get() ) );
+            assertFalse( acquired.get(), "No connection should be handed out when validation never succeeds" );
+            assertNotNull( error.get(), "Acquisition should fail" );
+            assertEquals( "Sorry, acquisition timeout!", error.get().getMessage(), "Acquisition should fail with the acquisition timeout" );
+            assertTrue( StallingConnection.opened.get() <= MAX_SIZE, format(
+                    "A bounded number of connections should be created. Created: {0}", StallingConnection.opened.get() ) );
+        }
+    }
+
+    @Test
+    @DisplayName( "validation that fails before the acquisition timeout is retried" )
+    void borrowValidationRetriedTest() throws Exception {
+        int MAX_SIZE = 10, ACQUISITION_MS = 2000, BAD_CONNECTIONS = 3;
+
+        StallingConnection.reset();
+        StallingConnection.failValidations.set( BAD_CONNECTIONS ); // stale sessions, discarded without delay
+
+        AgroalDataSourceConfigurationSupplier configurationSupplier = new AgroalDataSourceConfigurationSupplier()
+                .metricsEnabled()
+                .connectionPoolConfiguration( cp -> cp
+                        .initialSize( 0 )
+                        .minSize( 0 )
+                        .maxSize( MAX_SIZE )
+                        .validateOnBorrow( true )
+                        .acquisitionTimeout( ofMillis( ACQUISITION_MS ) )
+                        .connectionValidator( AgroalConnectionPoolConfiguration.ConnectionValidator.defaultValidator() )
+                        .connectionFactoryConfiguration( cf -> cf.connectionProviderClass( StallingDataSource.class ) )
+                );
+
+        try ( AgroalDataSource dataSource = AgroalDataSource.from( configurationSupplier ) ) {
+            try ( Connection connection = dataSource.getConnection() ) {
+                assertNotNull( connection, "The acquisition should retry past the connections that fail validation" );
+            }
+            assertEquals( BAD_CONNECTIONS + 1, StallingConnection.opened.get(), "One connection should be created per failed validation, plus the good one" );
+        }
+    }
+
+    @Test
     @DisplayName( "flush the pool when the validation failure threshold is reached" )
     void validationFailureFlushThresholdTest() throws Exception {
         int POOL_SIZE = 6, VALIDATION_MS = 300;
@@ -678,6 +759,65 @@ public class ValidationTests {
         @Override
         public boolean isValid(int timeout) throws SQLException {
             return index >= failBelow.get(); // connections with an index below failBelow are bad
+        }
+    }
+
+    public static class StallingDataSource implements MockDataSource {
+
+        @Override
+        public Connection getConnection() throws SQLException {
+            return new StallingConnection();
+        }
+    }
+
+    // a connection that takes its time to fail validation, like a database that accepts connections but does not answer the validation query
+    public static class StallingConnection implements MockConnection {
+
+        static final AtomicInteger validationDelayMs = new AtomicInteger(), failValidations = new AtomicInteger();
+        static final AtomicInteger opened = new AtomicInteger(), closed = new AtomicInteger(), open = new AtomicInteger(), maxOpen = new AtomicInteger();
+
+        private boolean closed_;
+
+        static void reset() {
+            validationDelayMs.set( 0 );
+            failValidations.set( 0 );
+            opened.set( 0 );
+            closed.set( 0 );
+            open.set( 0 );
+            maxOpen.set( 0 );
+        }
+
+        StallingConnection() {
+            opened.incrementAndGet();
+            maxOpen.accumulateAndGet( open.incrementAndGet(), Math::max );
+        }
+
+        @Override
+        public void close() throws SQLException {
+            if ( !closed_ ) {
+                closed_ = true;
+                closed.incrementAndGet();
+                open.decrementAndGet();
+            }
+        }
+
+        @Override
+        public boolean isClosed() throws SQLException {
+            return closed_;
+        }
+
+        @Override
+        public boolean isValid(int timeout) throws SQLException {
+            if ( failValidations.get() <= 0 ) {
+                return !closed_;
+            }
+            failValidations.decrementAndGet();
+            try {
+                Thread.sleep( validationDelayMs.get() );
+            } catch ( InterruptedException e ) {
+                Thread.currentThread().interrupt();
+            }
+            return false;
         }
     }
 
