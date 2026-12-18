@@ -89,6 +89,11 @@ public class AgroalPropertiesReader implements Supplier<AgroalDataSourceConfigur
     public static final String VALIDATION_TIMEOUT_M = "validationTimeout_m";
     public static final String VALIDATION_FAILURE_FLUSH_THRESHOLD = "validationFailureFlushThreshold";
 
+    public static final String VALIDATION_FAILURE_BORROW_WINDOW = "validationFailureBorrowWindow";
+    public static final String VALIDATION_FAILURE_BORROW_WINDOW_MS = "validationFailureBorrowWindow_ms";
+    public static final String VALIDATION_FAILURE_BORROW_WINDOW_S = "validationFailureBorrowWindow_s";
+    public static final String VALIDATION_FAILURE_BORROW_WINDOW_M = "validationFailureBorrowWindow_m";
+
     public static final String LEAK_TIMEOUT = "leakTimeout";
     public static final String LEAK_TIMEOUT_MS = "leakTimeout_ms";
     public static final String LEAK_TIMEOUT_S = "leakTimeout_s";
@@ -215,6 +220,11 @@ public class AgroalPropertiesReader implements Supplier<AgroalDataSourceConfigur
         apply( connectionPoolSupplier::validationTimeout, AgroalPropertiesReader::parseDurationS, properties, VALIDATION_TIMEOUT_S );
         apply( connectionPoolSupplier::validationFailureFlushThreshold, Integer::parseInt, properties, VALIDATION_FAILURE_FLUSH_THRESHOLD );
         apply( connectionPoolSupplier::validationTimeout, AgroalPropertiesReader::parseDurationM, properties, VALIDATION_TIMEOUT_M );
+
+        apply( connectionPoolSupplier::validationFailureBorrowWindow, Duration::parse, properties, VALIDATION_FAILURE_BORROW_WINDOW );
+        apply( connectionPoolSupplier::validationFailureBorrowWindow, AgroalPropertiesReader::parseDurationMs, properties, VALIDATION_FAILURE_BORROW_WINDOW_MS );
+        apply( connectionPoolSupplier::validationFailureBorrowWindow, AgroalPropertiesReader::parseDurationS, properties, VALIDATION_FAILURE_BORROW_WINDOW_S );
+        apply( connectionPoolSupplier::validationFailureBorrowWindow, AgroalPropertiesReader::parseDurationM, properties, VALIDATION_FAILURE_BORROW_WINDOW_M );
 
         apply( connectionPoolSupplier::leakTimeout, Duration::parse, properties, LEAK_TIMEOUT );
         apply( connectionPoolSupplier::leakTimeout, AgroalPropertiesReader::parseDurationMs, properties, LEAK_TIMEOUT_MS );

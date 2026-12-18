@@ -90,6 +90,31 @@ public interface AgroalConnectionPoolConfiguration {
     int validationFailureFlushThreshold();
 
     /**
+     * Duration for which every connection is validated before being acquired (foreground validation) after a connection
+     * has been found to be unusable, overriding {@link #idleValidationTimeout()}. The window opens whenever a connection
+     * fails validation, throws an exception the {@link ExceptionSorter} classifies as fatal, or cannot be reset when it
+     * is returned to the pool; each new occurrence extends it.
+     * A duration of {@link Duration#ZERO} means that this feature is disabled.
+     * <p>
+     * A connection closed by the peer while it was checked out cannot be detected without a round trip, and the pool has
+     * no reason to make one: the connection was in use a moment ago, so {@link #idleValidationTimeout()} does not consider
+     * it idle. That is what happens when a database node or a connection pooler drains its clients gracefully, closing
+     * each connection as soon as its current transaction ends. {@link #validateOnBorrow()} catches it, at the cost of a
+     * round trip on every acquisition for the whole life of the pool.
+     * <p>
+     * This setting pays that cost only while something is known to be wrong: nothing in steady state, validation on borrow
+     * for the duration of the window once a connection has been found dead. Unlike {@link #validationFailureFlushThreshold()},
+     * which replaces the pool as a whole, every connection is validated individually, so connections to nodes that are
+     * still healthy are kept and only the dead ones are replaced. The two compose: the first failure opens this window,
+     * and failures reaching the flush threshold in the same background validation run still flush the pool.
+     * <p>
+     * Requires a {@link #connectionValidator()}, and an {@link #exceptionSorter()} for a failure the application sees to
+     * open the window. The first connection handed out after it was closed still fails, as the pool cannot know before
+     * something tells it; the window is what keeps that from happening to the connections that follow.
+     */
+    Duration validationFailureBorrowWindow();
+
+    /**
      * Connections idle for longer than this time period are flushed from the pool.
      * A duration of {@link Duration#ZERO} means that this feature is disabled.
      */
